@@ -328,7 +328,8 @@
       "/" + encodeURIComponent(cfg.repo) + "/git/trees/" + encodeURIComponent(cfg.branch) + "?recursive=1";
     var headers = { "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
     if (cfg.token) headers["Authorization"] = "Bearer " + cfg.token;
-    return fetch(url, { headers: headers })
+    /* no-store: a minute-old cached tree is exactly the stale view that hides the move */
+    return fetch(url, { headers: headers, cache: "no-store" })
       .then(function (res) {
         if (!res.ok) { var err = new Error("queue relocate tree " + res.status); err.status = res.status; throw err; }
         return res.json();

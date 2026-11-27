@@ -1568,9 +1568,21 @@
     return API + "/repos/" + encodeURIComponent(_cfg.owner) + "/" + encodeURIComponent(_cfg.repo);
   }
 
+  /* every GitHub READ goes around the browser's HTTP cache. GitHub answers
+     GETs with "Cache-Control: max-age=60", so a default fetch hands back the
+     copy it took up to a minute ago WITHOUT asking — and the two reads that
+     decide a write (the move preflight and the 409 refetch) then see the job
+     as it was BEFORE this device's own last commit. That was the 2026-11-27
+     "destaging -> invoicing skips steps" toast: hop 1 landed, hop 2's move
+     read a minute-old destaging copy and refused. sw.js already passes
+     api.github.com straight through; this closes the layer under it. */
+  function ghGet(url) {
+    return fetch(url, { headers: ghHeaders(), cache: "no-store" });
+  }
+
   /* probe — used by identity.setToken; returns the fetch Response */
   data.probeRepo = function () {
-    return fetch(ghBase(), { headers: ghHeaders() });
+    return ghGet(ghBase());
   };
 
   /* listJobs: ONE tree call, filter 10-jobs/**.md, read each, build Job[].
@@ -1578,7 +1590,7 @@
      the phase folders are a fixed enum, so fall back to listing each one. */
   data.listJobs = function () {
     var treeUrl = ghBase() + "/git/trees/" + encodeURIComponent(_cfg.branch) + "?recursive=1";
-    return fetch(treeUrl, { headers: ghHeaders() })
+    return ghGet(treeUrl)
       .then(function (res) {
         if (!res.ok) return res.text().then(function (t) { throw mkErr(res.status, "listJobs tree", t); });
         return res.json();
@@ -1655,7 +1667,7 @@
   function listJobPathsByFolder() {
     return Promise.all(PHASE_FOLDERS.map(function (ph) {
       var url = ghBase() + "/contents/" + encodePath("10-jobs/" + ph) + "?ref=" + encodeURIComponent(_cfg.branch);
-      return fetch(url, { headers: ghHeaders() })
+      return ghGet(url)
         .then(function (res) {
           if (res.status === 404) return []; // folder empty on this branch — GitHub drops empty dirs
           if (!res.ok) return res.text().then(function (t) { throw mkErr(res.status, "listJobs folder " + ph, t); });
@@ -1674,7 +1686,7 @@
   /* readJob: GET contents -> {content,sha}; decode; parse; attach _meta. */
   data.readJob = function (path) {
     var url = ghBase() + "/contents/" + encodePath(path) + "?ref=" + encodeURIComponent(_cfg.branch);
-    return fetch(url, { headers: ghHeaders() })
+    return ghGet(url)
       .then(function (res) {
         if (!res.ok) return res.text().then(function (t) { throw mkErr(res.status, "readJob " + path, t); });
         return res.json();
@@ -1699,7 +1711,7 @@
     if (FXC.state && FXC.state.mode !== "live") return Promise.resolve(null);
     var url = ghBase() + "/commits?path=" + encodeURIComponent(path) +
       "&sha=" + encodeURIComponent(_cfg.branch) + "&per_page=30";
-    return fetch(url, { headers: ghHeaders() })
+    return ghGet(url)
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (list) {
         if (!Array.isArray(list)) return null;
@@ -1723,6 +1735,35 @@
      flushed later (or by whoever holds the phone then) must carry its
      CAPTURE-time stamp, not the flusher's (queue.js, 2026-07-07). */
   data.writeJob = function (path, newText, sha, message, opts) {
+    return serialWrite(function () { return writeJobNow(path, newText, sha, message, opts); });
+  };
+
+  /* ONE GitHub write in flight at a time, app-wide. GitHub's Contents API
+     refuses overlapping writes to a branch with a 409 even when they touch
+     DIFFERENT files (its docs: use these endpoints serially) — so two cards
+     advanced a few seconds apart had their chains collide, and the loser's
+     chain stopped half-way (2762 at destaging while 2805's chain started,
+     2026-11-27). Every write waits for the one ahead of it; a move
+     (preflight + PUT + DELETE) holds the line as one unit. A write that
+     hangs gives the line up after WRITE_SLOT_MS so dead signal on one save
+     can never block every save behind it until a reload. */
+  var WRITE_SLOT_MS = 30000;
+  var _writeTail = Promise.resolve(); // never rejects
+  function serialWrite(fn) {
+    var prev = _writeTail;
+    var run = prev.then(fn);
+    _writeTail = prev.then(function () {
+      return new Promise(function (resolve) {
+        var t = setTimeout(resolve, WRITE_SLOT_MS);
+        if (t && t.unref) t.unref();
+        var done = function () { clearTimeout(t); resolve(); };
+        run.then(done, done);
+      });
+    });
+    return run;
+  }
+
+  function writeJobNow(path, newText, sha, message, opts) {
     opts = opts || {};
     var author = opts.author
       ? { name: opts.author.name, email: opts.author.email || "field@fxcoating.ca" }
@@ -1737,9 +1778,8 @@
          edit.js writeOnce's existing 409 branch then refetches and rebuilds
          the move from the FRESH content, so a concurrent edit rides along
          instead of being silently dropped into the torn-cleanup path. */
-      return fetch(ghBase() + "/contents/" + encodePath(opts.move.oldPath) + "?ref=" + encodeURIComponent(_cfg.branch), {
-        headers: ghHeaders()
-      }).then(function (pre) {
+      return ghGet(ghBase() + "/contents/" + encodePath(opts.move.oldPath) + "?ref=" + encodeURIComponent(_cfg.branch)
+      ).then(function (pre) {
         if (!pre.ok) return pre.text().then(function (t) { throw mkErr(pre.status, "writeJob move preflight", t); });
         return pre.json();
       }).then(function (cur) {
@@ -1821,7 +1861,7 @@
     }).then(function (j) {
       return { sha: j.content && j.content.sha };
     });
-  };
+  }
 
   /* ---- removeStaleDuplicate({jobNumber, stalePath, staleSha}) : delete the
           stale copy a torn phase-move left behind (see listJobs detection).
@@ -1837,8 +1877,10 @@
       author: author,
       committer: author
     };
-    return fetch(ghBase() + "/contents/" + encodePath(dup.stalePath), {
-      method: "DELETE", headers: ghHeaders(), body: JSON.stringify(body)
+    return serialWrite(function () {
+      return fetch(ghBase() + "/contents/" + encodePath(dup.stalePath), {
+        method: "DELETE", headers: ghHeaders(), body: JSON.stringify(body)
+      });
     }).then(function (res) {
       if (!res.ok) return res.text().then(function (t) { throw mkErr(res.status, "removeStaleDuplicate", t); });
       return true;
@@ -1880,8 +1922,10 @@
       author: author,
       committer: author
     };
-    return fetch(ghBase() + "/contents/" + encodePath(path), {
-      method: "PUT", headers: ghHeaders(), body: JSON.stringify(body)
+    return serialWrite(function () {
+      return fetch(ghBase() + "/contents/" + encodePath(path), {
+        method: "PUT", headers: ghHeaders(), body: JSON.stringify(body)
+      });
     }).then(function (res) {
       if (res.status === 422) return { alreadyExists: true }; // write-once: this cid already landed
       if (!res.ok) return res.text().then(function (t) { throw mkErr(res.status, "writeIntake", t); });
